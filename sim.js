@@ -1,124 +1,67 @@
-/* Pure logic for the Florence audit. No DOM. The ledger, the hidden problem, the tests and the statistics all live here, so they can be checked. */
+/* Domain 2 logic: one invented company, Alder Clinics. No DOM. Every number shown on the page is computed here. */
 (function(root){
 const rng=s=>()=>{s|=0;s=s+0x6D2B79F5|0;let t=Math.imul(s^s>>>15,1|s);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296};
-/* ---- the calendar of 1472 was Julian ---- */
-const jdn=(y,m,d)=>367*y-Math.floor(7*(y+5001+Math.trunc((m-9)/7))/4)+Math.trunc(275*m/9)+d+1729777;
-const ML=[31,29,31,30,31,30,31,31,30,31,30,31],MN=['January','February','March','April','May','June','July','August','September','October','November','December'],J0=jdn(1472,1,1);
-const md=i=>{let m=0;while(i>=ML[m]){i-=ML[m];m++}return[m,i+1]},dow=i=>(J0+i)%7,/* 0 is Monday */date=i=>{const[m,d]=md(i);return`${d} ${MN[m]}`};
-const closed=i=>{const[m,d]=md(i);return dow(i)===6||m===5&&d===24||m===11&&d===25};
+/* 1. obligations: [key, fact, name, kind, what it covers, who it fits] */
+const LAW=[['ca','Runs a private business in Canada','PIPEDA','Law','Personal information in commercial activity. Some provinces apply their own law instead. In June 2026 the government introduced Bill C-36 to replace it, so check the current status.'],['eu','Offers services to people in the EU','GDPR','Law','Personal data of people in the EU, wherever the company is based.'],['us','Handles US patient data for US providers','HIPAA','Law','Protected health information held by covered entities and their business associates.'],['sox','Shares listed on a US exchange','Sarbanes-Oxley Act','Law','Internal control over financial reporting, including the IT behind it.'],['card','Accepts payment cards','PCI DSS','Industry standard','Cardholder data. Enforced through contracts with banks and card brands. It is not a law.'],['fin','Is a financial firm in the EU','DORA','Law','Digital resilience of financial entities, including their technology suppliers.']];
+/* 2. duties and conflicts */
+const STAFF=['Priya','Omar','Lena','Sam'];
+const DUTY=[['build','Write application code'],['move','Move code into production'],['test','Sign off quality tests'],['dba','Administer databases'],['ops','Run production systems'],['sec','Grant user access'],['log','Review security logs'],['enter','Enter payments'],['appr','Approve payments']];
+const CONF=[['build','move','Could put unapproved or harmful code straight into production.'],['build','test','Would be approving their own work.'],['build','ops','Could change a live system and hide it.'],['build','dba','Could change data without going through the application.'],['build','sec','Could give their own code or account any access.'],['dba','sec','Could create an account, use it on the data, and remove it.'],['dba','log','Would be reviewing their own activity.'],['sec','log','Would be reviewing their own activity.'],['ops','log','Would be reviewing their own activity.'],['enter','appr','Could create and approve a false payment.'],['sec','enter','Could create a fake user to approve their own payment.']];
+const conflicts=d=>CONF.filter(([a,b])=>d[a]===d[b]).map(([a,b,w])=>({who:STAFF[d[a]],a:DUTY.find(x=>x[0]===a)[1],b:DUTY.find(x=>x[0]===b)[1],w}));
+/* 3. documents: name, type, approved, months since review, link to a policy */
+const LIMIT=12;
+/* 4. applications: name, capability, yearly cost, still supported */
+const APPS=[['Booking West','Booking',120,1],['Booking East','Booking',90,0],['Patient records','Records',300,1],['Old records archive','Records',80,0],['Billing','Billing',150,1],['Billing spreadsheets','Billing',10,1],['Lab system','Laboratory',200,0],['Email','Messaging',60,1],['Reporting','Reporting',70,1]],ACT=['Keep','Replace','Retire'];
+function arch(a){const caps=[...new Set(APPS.map(x=>x[1]))],live=APPS.filter((_,i)=>a[i]<2),dup=caps.filter(c=>live.filter(x=>x[1]===c).length>1),lost=caps.filter(c=>!live.some(x=>x[1]===c)),old=APPS.filter((x,i)=>!x[3]&&a[i]===0).map(x=>x[0]);return{run:live.reduce((s,x)=>s+x[2],0),base:APPS.reduce((s,x)=>s+x[2],0),once:APPS.reduce((s,x,i)=>s+(a[i]===1?x[2]*1.5:0),0),dup,lost,old}}
+/* 5. risks: name, times a year, low and high loss in thousands (5th and 95th percentile), what treatment does, its cost, topic that drives it */
+const RISK=[['Payment fraud by an insider',.3,20,400,'Segregate duties and review exceptions',15,1],['Patient data exposed',.25,100,2500,'Encrypt, classify and restrict access',90,6],['Unsupported system fails',.8,30,350,'Replace on a planned roadmap',120,3],['Key supplier goes down',.6,40,600,'Second supplier and tested exit plan',60,8],['Fine for breaking a rule',.15,50,1500,'Named owners and compliance checks',30,0],['Major project fails',.35,80,900,'Stage gates and independent reviews',25,7]];
+const TREAT=['Accept','Mitigate','Share','Avoid'];
+const Z=1.6449,ln=(lo,hi)=>{const m=(Math.log(lo)+Math.log(hi))/2,s=(Math.log(hi)-Math.log(lo))/(2*Z);return{m,s,mean:Math.exp(m+s*s/2)}};
+/* frequency and severity after treatment. mitigate: likelihood falls. share: you keep a fifth of each loss, plus a premium. avoid: the activity stops */
+function treat(i,t,f=1){const r=RISK[i],l=ln(r[2],r[3]);let q=r[1]*f,k=1,cost=0;if(t===1){q*=.3;cost=r[5]}if(t===2){k=.2;cost=Math.round(r[1]*l.mean*.8*1.25)}if(t===3)q=0;return{q,k,cost,sle:l.mean*k,ale:q*l.mean*k,m:l.m,s:l.s}}
+const register=c=>{const f=drivers(c);return RISK.map((r,i)=>({n:r[0],...treat(i,c.treat[i],f[i]),raw:treat(i,0,f[i]).ale,f:f[i],t:c.treat[i]}))};
+/* each year: a Poisson number of events for each risk, each with a lognormal loss */
+function years(c,n=5000,seed=9){const r=rng(seed),R=register(c),o=[],nz=()=>Math.sqrt(-2*Math.log(1-r()))*Math.cos(6.283185307*r());for(let y=0;y<n;y++){let s=0;for(const x of R){if(!x.q)continue;let k=0,p=Math.exp(-x.q),a=r();let e=p;while(a>e&&k<60){k++;p*=x.q/k;e+=p}for(let j=0;j<k;j++)s+=Math.exp(x.m+x.s*nz())*x.k}o.push(s)}return o.sort((a,b)=>a-b)}
+const APPETITE={mean:450,bad:1500};
+/* 6. privacy: checks and the principle each one serves */
+const PRIV=[['notice','People were told about this use','Lawfulness, fairness and transparency'],['basis','There is a valid legal basis, such as consent','Lawfulness, fairness and transparency'],['purpose','The new use matches why the data was collected','Purpose limitation'],['min','Only the fields needed are sent','Data minimization'],['acc','Wrong details can be corrected everywhere','Accuracy'],['keep','The partner deletes it after 90 days','Storage limitation'],['sec','It is encrypted, and access is limited','Integrity and confidentiality'],['proof','The decision, risks and contract are on record','Accountability']];
+/* 7. data: name, true class from its contents, why */
+const CLS=['Public','Internal','Confidential','Restricted'],OWN=['Nobody','IT department','Business manager'];
+const DATA=[['Patient records',3,'Health details of named people.'],['Payroll',2,'Pay and bank details of staff.'],['Clinic opening hours',0,'Already on the website.'],['Supplier contracts',2,'Prices and terms.'],['Staff phone list',1,'For staff, little harm if seen.'],['Appointment export for marketing',3,'It contains patient data, so it takes the same class.']];
+/* 8. projects: name, cost, value, goal, mandatory, depends on */
+const PROJ=[['Online booking',220,420,'Grow'],['Records upgrade',300,460,'Care'],['Privacy law changes',120,60,'Comply',1],['Lab replacement',260,380,'Care'],['Data warehouse',180,240,'Grow'],['AI triage pilot',150,260,'Grow',0,4],['Office move IT',90,80,'Run'],['Single sign-on',80,170,'Run'],['Chair’s mobile app',140,40,'None']];
+const pf=(p,b)=>{let c=0,v=0;const bad=[];PROJ.forEach((x,i)=>{if(p[i]){c+=x[1];v+=x[2];if(x[5]!==undefined&&!p[x[5]])bad.push(`${x[0]} needs ${PROJ[x[5]][0].toLowerCase()} first.`)}else if(x[4])bad.push(`${x[0]} is mandatory and not funded.`)});if(c>b)bad.push(`Over budget by ${c-b}.`);return{c,v,bad}};
+function bestPf(b){let r=null;for(let m=0;m<1<<PROJ.length;m++){const p=PROJ.map((_,i)=>m>>i&1),x=pf(p,b);if(x.bad.length)continue;if(!r||x.v>r.v||x.v===r.v&&x.c<r.c)r={p,...x}}return r}
+/* 9. vendors: scores 1 to 5 on each criterion, then two pass or fail requirements */
+const CRIT=['Fits the need','Security','Price','Financial health','Support'],VEND=[['Northlight',[4,5,2,4,4],1,1],['QuickCloud',[4,2,5,2,3],0,1],['Harbor Systems',[5,4,3,4,3],1,1],['Overseas Hosting',[3,3,5,3,2],1,0]],MUST=['Accepts your right to audit','Keeps data in approved countries'];
+const score=w=>{const t=w.reduce((a,b)=>a+b,0)||1;return VEND.map((v,i)=>({i,n:v[0],s:v[1].reduce((a,x,j)=>a+x*w[j],0)/t,ok:!!(v[2]&&v[3])})).sort((a,b)=>b.s-a.s)};
+const CLAUSE=[['audit','Right to audit'],['sla','Service levels, measured, with penalties'],['data','You own your data and get it back'],['breach','Prompt notice of incidents'],['sub','Approval of subcontractors'],['law','Compliance with your laws'],['cont','Continuity and recovery, tested'],['exit','Exit and transition help'],['escrow','Source code escrow, for critical software']];
+const SOC=[['SOC 1, Type 2','Covers controls over financial reporting. Not the question you are asking.'],['SOC 2, Type 1','The right subject, but only the design on one date. It doesn’t show that controls worked.'],['SOC 2, Type 2','Right. Security controls, tested over a period.'],['SOC 3','A public summary. It leaves out the tests and their results.']];
+const downtime=a=>(1-a/100)*365*24;
+/* 10. two years of months: patch backlog (KRI) and outage hours (KPI). Outages follow the backlog about two months later */
+const KRI=[22,25,21,28,34,47,58,52,33,26,24,41,30,27,25,36,49,63,71,55,38,29,26,31],KPI=[2,1,3,2,2,3,4,11,14,9,3,2,2,3,2,1,3,5,12,17,19,10,4,2],BADK=8;
+function warn(th){let good=0,miss=0,fals=0;const hit=[];for(let m=0;m<24;m++)if(KRI[m]>=th){const c=[m+1,m+2].some(k=>KPI[k]>BADK);hit.push(m);c?good++:fals++}/* a spell of bad months counts once, and is caught if any warning came in the two months before it began */const sp=[];for(let m=0;m<24;m++)if(KPI[m]>BADK&&!(KPI[m-1]>BADK))sp.push(m);for(const m of sp)if(!hit.some(h=>h===m-1||h===m-2))miss++;return{hit,good,fals,miss,spells:sp.length}}
+/* 11. quality: defects made per release, a c-chart, and what escapes */
+const pois=(l,r)=>{let k=0,p=Math.exp(-l),s=p,u=r();while(u>s&&k<200){k++;p*=l/k;s+=p}return k};
+function quality(qa,qc,seed=4){const r=rng(seed),l=qa?5:13,made=[];for(let i=0;i<24;i++)made.push(pois(i===16?l+24:l,r));const base=made.filter((_,i)=>i!==16),c=base.reduce((a,b)=>a+b,0)/base.length,esc=made.map(m=>{let k=0;for(let i=0;i<m;i++)if(!(qc&&r()<.75))k++;return k});return{made,esc,c,hi:c+3*Math.sqrt(c),lo:Math.max(0,c-3*Math.sqrt(c)),out:made.map((m,i)=>m>c+3*Math.sqrt(c)?i:-1).filter(i=>i>=0),tm:made.reduce((a,b)=>a+b,0),te:esc.reduce((a,b)=>a+b,0)}}
 
-/* ---- people and suppliers, all invented ---- */
-const WHO=[['Tommaso Gelli','buyer'],['Matteo Baldi','manager'],['Piero Nardi','cashier'],['Lapo Fini','bookkeeper']];
-const VN=['Vanni Wool','Rosso Dye Works','Bardo Paper','Cecchi Transport','Lotti Candles','Neri Timber','Orlandi Silk','Parenti Locks','Salvi Ink','Tani Stone','Ubaldi Grain','Venturi Oil','Zeno Couriers','Corsi Leather','Dini Copper','Falco Stables','Ghini Linen','Marri Glass','Nuti Rope','Pucci Repairs','Renzi Wax','Simoni Wine','Tosi Iron','Verri Books','Lippi Bricks','Conti New Mill'],GHOST='Compagnia San Luca';
-const LIMIT=100;
-/* each hidden problem: who, what leaves a trace, the weakness behind it */
-const SCH=[
- {k:'ghost',who:0,t:'Payments to a supplier that does not exist',rule:'Every supplier is verified before the first payment.',cause:'The buyer can add a new supplier alone, and nobody checks that it exists.',fix:'Have someone outside purchasing verify each new supplier against the guild register, and review the list every quarter.',fx:'Money was paid for goods that never arrived.'},
- {k:'dup',who:2,t:'Invoices paid twice',rule:'Each invoice is paid once.',cause:'Nothing compares a new payment with earlier ones, and one person both holds the cash and handles the invoices.',fix:'Mark each invoice as paid, block repeated invoice numbers, and give invoices and cash to different people.',fx:'Second payments left the bank and never reached the suppliers.'},
- {k:'split',who:0,t:'Large orders split to avoid approval',rule:'Orders of 100 florins or more need the owner’s signature.',cause:'The limit looks at each payment on its own, so nobody sees several orders to one supplier on one day.',fix:'Apply the limit to the total per supplier per day, and report near-limit orders to the owner.',fx:'Orders escaped review, at prices well above the market.'},
- {k:'skim',who:3,t:'Ledger amounts higher than what was paid',rule:'Every ledger entry agrees with the supplier’s signed receipt.',cause:'The bookkeeper records payments and also checks them, sometimes alone in the building on closed days.',fix:'Have someone independent reconcile the ledger to signed receipts each month, and review entries made on closed days.',fx:'The difference between the ledger and the receipts was taken.'},
- {k:'gap',who:2,t:'Vouchers missing and cash gone',rule:'Every voucher number is accounted for, and cash is counted by someone independent.',cause:'The cashier keeps the vouchers and is the only person who counts the cash.',fix:'Account for every voucher number, and have surprise cash counts done by someone who doesn’t handle cash.',fx:'Cash left the box with no record.'},
- {k:'none',who:-1,t:'Careless records, but no sign of fraud',rule:'Records are complete and kept.',cause:'Delivery slips are kept loose, with no log and no one responsible.',fix:'Log and file every delivery slip the same day, and check the file monthly.',fx:'Some payments can’t be fully supported, though the goods did arrive.'}];
-
-/* ---- one year of the bank ---- */
-function makeCase(seed,scheme,power=1){const r=rng(seed*7919+13),pick=(a,b)=>a+Math.floor(r()*(b-a+1)),nz=()=>Math.sqrt(-2*Math.log(1-r()))*Math.cos(6.283185307*r()),L=[],s=scheme===undefined?Math.floor(rng(seed*31+5)()*6):scheme;
- const inv=VN.map(()=>pick(100,900)),open=[];for(let i=0;i<366;i++)if(!closed(i))open.push(i);
- const add=(d,v,amt,o={})=>{const x={d,v,inv:o.inv!==undefined?o.inv:++inv[v]||pick(1000,4000),amt:Math.round(amt*100)/100,rcpt:o.rcpt!==undefined?o.rcpt:true,req:0,app:1,pay:2,rec:3,t:!!o.t};x.paid=o.paid!==undefined?Math.round(o.paid*100)/100:x.amt;x.own=x.amt>=LIMIT;L.push(x);return x};
- const amt=()=>Math.max(.5,Math.exp(3.7+1.3*nz()));
- for(const d of open){const n=pick(5,10);for(let i=0;i<n;i++){const v=Math.floor(25*r()**1.3);add(d,v,amt())}}
- /* ordinary slips, present in every case */
- for(let i=0;i<3;i++){const a=L[pick(50,L.length-200)];add(open[Math.min(open.length-1,open.indexOf(a.d)+pick(6,20))],a.v,a.amt,{inv:a.inv,rcpt:true})}
- for(let i=0;i<3;i++)add(open[pick(200,290)],25,30+r()*50,{rcpt:true});
- const days=[];for(let i=0;i<366;i++)if(closed(i))days.push(i);for(let i=0;i<3;i++)add(days[pick(3,days.length-4)],pick(0,24),amt(),{rcpt:true});
- for(let i=0;i<5;i++){const a=L[pick(0,L.length-1)];a.paid=Math.round((a.amt+(r()<.5?-1:1)*Math.min(1,a.amt/4))*100)/100}
- {const d=open[pick(60,200)],v=pick(0,24);add(d,v,72+r()*20,{rcpt:true});add(d,v,72+r()*20,{rcpt:true})}
- {const a=pick(120,180);let n=0;for(const x of L)if(n<9&&x.d>=open[a]&&x.d<=open[a+9]&&r()<.14){x.app=3;n++}}
- /* about one delivery slip in fifty is lost, evenly */
- {const n=Math.round(L.length*.02),u=new Set();while(u.size<n){const x=L[pick(0,L.length-1)];if(x.v<25)u.add(x)}u.forEach(x=>x.rcpt=false)}
- /* the hidden problem */
- const N=k=>Math.round(k*power);let miss=[],loss=0;
- if(s===0)for(let i=0,n=N(44);i<n;i++){const a=60+r()*39;loss+=a;add(open[Math.floor((i+.5)/n*open.length)],26,a,{rcpt:false,t:1,inv:101+i})}
- if(s===1)for(let i=0,n=N(46),c=L.filter(x=>x.amt>20&&x.amt<400&&x.v<25&&!x.t);i<n;i++){const a=c[Math.floor((i+.5)/n*c.length)],j=open.indexOf(a.d);loss+=a.amt;add(open[Math.min(open.length-1,Math.max(0,j)+pick(4,18))],a.v,a.amt,{inv:a.inv,rcpt:true,t:1})}
- if(s===2)for(let i=0,n=N(24);i<n;i++){const d=open[Math.floor((i+.5)/n*open.length)],v=[3,9][i%2];for(let j=0;j<3;j++){const a=74+r()*25;loss+=a*.18;add(d,v,a,{rcpt:true,t:1})}}
- if(s===3)for(let i=0,n=N(60);i<n;i++){const d=i%3?days[Math.floor((i+.5)/n*days.length)]:open[pick(0,open.length-1)],p=25+r()*150,a=p*(1.15+r()*.25);loss+=a-p;add(d,pick(0,24),a,{paid:p,rcpt:true,t:1})}
- L.sort((a,b)=>a.d-b.d);const gone=new Set(),tot=L.length+4+(s===4?N(38):0),free=[];
- /* spoiled vouchers are kept and marked void; stolen ones are simply absent */
- while(gone.size<tot-L.length)gone.add(pick(20,tot-20));const g=[...gone],stolen=s===4?g.slice(4):[];let no=1,k=0;for(let i=1;i<=tot;i++){if(!gone.has(i)){L[k].no=1000+i;k++}}
- g.forEach((n,i)=>{const bad=i>=4,a=bad?30+r()*140:0;loss+=a;const j=Math.min(L.length-1,Math.round(n/tot*L.length));miss.push({no:1000+n,d:L[j].d,amt:Math.round(a*100)/100,t:bad})});
- L.forEach((x,i)=>x.i=i);return{seed,s,L,miss,loss:Math.round(loss),ghost:GHOST,total:L.reduce((a,x)=>a+x.amt,0)}}
-const vname=v=>v===26?GHOST:VN[v];
-
-/* ---- tests over the whole ledger. hi: more than ordinary slips explain ---- */
-const digits=L=>{const c=Array(9).fill(0);for(const x of L){let a=x.amt;while(a>=10)a/=10;while(a<1)a*=10;c[Math.floor(a+1e-9)-1]++}return c};
-const BEN=[1,2,3,4,5,6,7,8,9].map(d=>Math.log10(1+1/d)),mad=L=>digits(L).reduce((a,c,i)=>a+Math.abs(c/L.length-BEN[i]),0)/9;
-const TESTS=[
- {k:'dup',n:'Same invoice paid twice',w:'Compares supplier and invoice number across the year.',max:8,f:L=>{const m=new Map(),o=[];for(const x of L){const k=x.v+'/'+x.inv;if(m.has(k))o.push(x.i);else m.set(k,x.i)}return o}},
- {k:'gap',n:'Missing voucher numbers',w:'Looks for breaks in the sequence.',max:10,f:(L,c)=>c.miss.map(m=>m.no)},
- {k:'closed',n:'Entries on closed days',w:'Sundays, Saint John’s Day and Christmas.',max:10,f:L=>L.filter(x=>closed(x.d)).map(x=>x.i)},
- {k:'split',n:'Orders split below the limit',w:'Same supplier, same day, each between 70 and 100 florins.',max:26,f:L=>{const m={};for(const x of L)if(x.amt<LIMIT&&x.amt>=70)(m[x.d+'/'+x.v]=m[x.d+'/'+x.v]||[]).push(x);return Object.values(m).filter(a=>a.length>1&&a.reduce((s,x)=>s+x.amt,0)>=LIMIT).flat().map(x=>x.i)}},
- {k:'norec',n:'Paid with no delivery slip',w:'Matches payments to proof that goods arrived.',max:66,f:L=>L.filter(x=>!x.rcpt).map(x=>x.i)},
- {k:'vendor',n:'Suppliers missing from the approved list',w:'Matches suppliers to the bank’s own list.',max:8,f:L=>L.filter(x=>x.v>=25).map(x=>x.i)},
- {k:'diff',n:'Ledger differs from the receipt',w:'Compares what was recorded with what the supplier signed for.',max:15,f:L=>L.filter(x=>Math.abs(x.amt-x.paid)>.005).map(x=>x.i)},
- {k:'sod',n:'One person did two steps',w:'Finds payments approved and recorded by the same person.',max:14,f:L=>L.filter(x=>new Set([x.req,x.app,x.pay,x.rec]).size<4).map(x=>x.i)}];
-const run=(k,c)=>{const t=TESTS.find(x=>x.k===k),ids=t.f(c.L,c);return{k,ids,n:ids.length,hi:ids.length>t.max}};
-/* which hidden problem lights up which test */
-const SIG={dup:[1],gap:[4],closed:[3],split:[2],norec:[0],vendor:[0],diff:[3],sod:[]};
-
-/* ---- field work. r: how far the source can be trusted ---- */
-const FIELD=[
- {k:'guild',n:'Ask the guild for its register',src:'Outside confirmation',r:.95,sig:[0]},
- {k:'letters',n:'Write to the suppliers',src:'Outside confirmation',r:.95,sig:[1,3]},
- {k:'cash',n:'Count the cash by surprise',src:'Your own observation',r:.9,sig:[4]},
- {k:'store',n:'Inspect the warehouse book',src:'Original documents',r:.85,sig:[0]},
- {k:'orders',n:'Inspect the original order letters',src:'Original documents',r:.85,sig:[2]},
- {k:'door',n:'Read the porter’s door book',src:'Independent internal record',r:.8,sig:[3]}];
-const fl=n=>Math.round(n).toLocaleString('en');
-function field(k,c){const hi=FIELD.find(f=>f.k===k).sig.includes(c.s),T=c.L.filter(x=>x.t),sum=T.reduce((a,x)=>a+x.amt,0),n=T.length,st=c.miss.filter(m=>m.t);let t;
- if(k==='guild')t=hi?`The guild has no record of ${GHOST}. The bank paid it ${n} times, ${fl(sum)} florins in all.`:'Every supplier is on the guild’s register. Conti New Mill joined this year, which is why the bank’s own list missed it.';
- if(k==='letters')t=c.s===1?`The suppliers say they were paid once. ${n} second payments, ${fl(sum)} florins, never reached them.`:c.s===3?`The suppliers received less than the ledger says in ${n} cases. The difference is ${fl(c.loss)} florins.`:c.s===0?`Real suppliers agree with the ledger, apart from a few small copying slips. The letter to ${GHOST} came back undelivered.`:'The suppliers agree with the ledger, apart from a few small copying slips and three repeat invoices they had already refunded.';
- if(k==='cash')t=hi?`The box is ${fl(c.loss)} florins short. ${st.length} missing vouchers have no void slip behind them.`:'The cash agrees with the ledger. The four missing voucher numbers are in the drawer, inked over and marked void.';
- if(k==='store')t=hi?`${n} deliveries paid for were never entered at the warehouse, all from one supplier.`:'The goods arrived. About one delivery slip in fifty has been lost, spread evenly over all suppliers.';
- if(k==='orders')t=hi?`${n/3} orders were written as one and then cut into three, all on the same day. Prices ran about 18% above the market.`:'The orders match the payments. Two small orders fell on the same day by chance.';
- if(k==='door')t=hi?`The bookkeeper came in alone on ${new Set(T.filter(x=>closed(x.d)).map(x=>x.d)).size} closed days. The entries were made then.`:'Three closed-day visits in the year, each with two people signed in and a note explaining why.';
- return{k,hi,t}}
-
-/* ---- witnesses: true remarks, but only remarks ---- */
-const SAY=[
- ['I choose the suppliers and write the orders. I know every merchant between here and Pisa.','I approve payments, and anything of 100 florins or more goes on to the owner.','I pay out the money, and I keep the cash box and the vouchers.','I write up the ledger every day, and I check it at month end.'],
- [/*ghost*/[null,'Purchasing runs itself. Tommaso even finds new suppliers without troubling me.','One supplier’s money is always collected by Tommaso. He says they are busy people.',`I have written ${GHOST} in the ledger dozens of times. I have never met anyone from there.`],
-  /*dup*/['A wool merchant joked that we are generous and pay some bills twice. I took it as a joke.','Piero handles the invoices and the cash himself. It saves us a clerk.',null,'Some invoice numbers feel familiar when I write them down. I am paid to write, not to ask.'],
-  /*split*/[null,'Large orders used to go to the owner every week. This year there are hardly any. Odd, for a growing bank.','The same supplier will come three times in one morning, each time just under the limit.','I have pages of nineties in the ledger. Ninety-four, ninety-seven, ninety-one.'],
-  /*skim*/['A supplier told me what he was paid. I could have sworn the ledger said more.','Lapo is devoted. He even comes in on Sundays.','I pay what the supplier signs for. Once I saw a higher figure in the ledger. Lapo called it a fee.',null],
-  /*gap*/['I asked for an old voucher and was told it had been spoiled. That happens a lot, it seems.','The cash box is Piero’s affair. Nobody else has ever counted it.',null,'The voucher numbers jump. Piero says he spoils some with ink.'],
-  /*none*/['Delivery slips go in a box by the door. When the door is open, some blow away.','We are busy, and the paperwork suffers. I would not say more than that.','Now and then I spoil a voucher. I ink it over and keep it in the drawer.','I sometimes enter a payment with no slip. The goods are in the yard, so I know they came.']],
- ['Nothing worries me. We pay our suppliers and they are happy.','Worried? The accounts balance every month. What more could you want?','Everything I do is in order. You may ask anyone.','The ledger balances to the last coin. A balanced ledger speaks for itself.']];
-const HERR=['I don’t like to gossip, but {x} has a new horse.','You should ask {x} about that house in the hills.','{x} has been short-tempered since the summer.'];
-function witness(c,w){const s=c.s,h=SAY[1][s][w],guilty=SCH[s].who===w;let x=(w+1+c.seed%3)%4;if(x===w)x=(x+1)%4;if(SCH[s].who===x){x=(x+1)%4;if(x===w)x=(x+1)%4}return{role:SAY[0][w],worry:h||SAY[2][w],hint:!!h&&s<5,rumor:HERR[(w+c.seed)%3].replace('{x}',WHO[x][0].split(' ')[0]),about:x,guilty}}
-
-/* ---- Bayes over the six explanations ---- */
-const bayes=ev=>{let p=Array(6).fill(1/6);for(const e of ev){p=p.map((v,h)=>{const base=e.sig.includes(h)?.95:.04,l=e.hi?base:1-base;return v*(e.r*l+(1-e.r)*.5)});const t=p.reduce((a,b)=>a+b,0);p=p.map(v=>v/t)}return p};
-
-/* ---- attribute sampling ---- */
-const cdf=(k,n,p)=>{if(p<=0)return 1;if(p>=1)return k>=n?1:0;let q=Math.exp(n*Math.log(1-p)),s=q;for(let i=1;i<=k;i++){q*=(n-i+1)/i*p/(1-p);s+=q}return Math.min(1,s)};
-function size(conf,tol,exp){for(let k=0,n=1;k<400;k++){n=Math.max(n,k+1);while(cdf(k,n,tol)>1-conf+1e-12){n++;if(n>4000)return{n:Infinity,k}}if(k/n>=exp-1e-12)return{n,k}}return{n:Infinity,k:0}}
-function upper(k,n,conf){if(k>=n)return 1;let a=k/n,b=1;for(let i=0;i<60;i++){const m=(a+b)/2;cdf(k,n,m)>1-conf?a=m:b=m}return b}
-function draw(N,n,r){const s=new Set();while(s.size<Math.min(n,N))s.add(Math.floor(r()*N));return[...s]}
-/* chance that a random sample of n contains none of the K bad items among N */
-const none=(N,K,n)=>{let p=1;for(let i=0;i<n;i++)p*=Math.max(0,(N-K-i)/(N-i));return p};
-
-/* ---- risk ---- */
-const detection=(ar,ir,cr)=>Math.min(1,ar/(ir*cr));
-const BR=[['Rome',9,.3,9],['Venice',6,.25,6],['Milan',5,.45,6],['Bruges',7,.8,10],['London',4,.7,8],['Lyon',5,.35,5]];/* name, size, likelihood, impact */
-const found=(d,i)=>BR[i][2]*BR[i][3]*(1-Math.exp(-d/(BR[i][1]*4)));
-function plan(kind,total=120){if(kind===0)return BR.map(()=>total/6);if(kind===1){const s=BR.reduce((a,b)=>a+b[1],0);return BR.map(b=>total*b[1]/s)}const d=BR.map(()=>0);for(let i=0;i<total;i++){let b=0,g=-1;BR.forEach((_,j)=>{const x=found(d[j]+1,j)-found(d[j],j);if(x>g){g=x;b=j}});d[b]++}return d}
-const worth=d=>d.reduce((a,x,i)=>a+found(x,i),0);
-
-/* ---- controls along a payment ---- */
-const CT=[['rule','Written rule','Directive'],['deter','Notice of penalties','Deterrent'],['prev','Two signatures','Preventive'],['det','Monthly reconciliation','Detective'],['corr','Repair and refund process','Corrective'],['comp','Owner reviews the small team','Compensating']];
-function controls(on,seed=1,n=1000){const r=rng(seed),o={ok:0,never:0,stop:0,fixed:0,found:0,missed:0,path:[]};for(let i=0;i<n;i++){const u=[r(),r(),r(),r(),r(),r()];let bad=u[0]<.1;if(bad&&on.rule&&u[1]<.25||bad&&on.deter&&u[2]<.2){bad=false;o.never++;o.path.push(1);continue}if(!bad){o.ok++;o.path.push(0);continue}
-  if(on.prev&&u[3]<.7||!on.prev&&on.comp&&u[3]<.4){o.stop++;o.path.push(2);continue}if(on.det&&u[4]<.8){if(on.corr&&u[5]<.9){o.fixed++;o.path.push(3)}else{o.found++;o.path.push(4)}continue}o.missed++;o.path.push(5)}return o}
-
-/* ---- next year ---- */
-const FIX=[['Fix the weakness',.06],['Fix part of it, later',.45],['Dismiss someone, change nothing else',.7],['Accept the risk',1]];
-root.SIM={rng,jdn,date,dow,closed,md,WHO,VN,GHOST,vname,LIMIT,SCH,makeCase,digits,BEN,mad,TESTS,run,SIG,FIELD,field,witness,bayes,cdf,size,upper,draw,none,detection,BR,found,plan,worth,CT,controls,FIX,fl};
+/* the company as first found, and as it should be */
+const start=()=>({facts:{ca:1,card:1},own:{card:1},duty:{build:0,move:0,test:1,dba:1,ops:2,sec:1,log:1,enter:3,appr:3},docs:[['Information security policy','Policy',1,18,1],['Access control standard','Standard',1,8,1],['User access procedure','Procedure',1,5,1],['Remote work guideline','Guideline',1,9,1],['Acceptable use policy','Policy',0,30,1],['Backup procedure','Procedure',1,7,0]],apps:[0,0,0,0,0,0,0,0,0],treat:[0,0,0,0,0,0],priv:{sec:1,acc:1},data:[[3,1],[1,2],[0,2],[2,2],[1,2],[1,0]],pick:[1,1,0,0,1,1,1,0,1],budget:1000,w:[4,3,5,2,2],vendor:1,cl:{sla:1,data:1},soc:3,kri:66,qa:0,qc:1});
+const good=()=>({facts:{ca:1,card:1},own:{ca:1,card:1},duty:{build:0,move:3,test:3,dba:1,ops:1,sec:2,log:0,enter:3,appr:2},docs:[['Information security policy','Policy',1,0,1],['Access control standard','Standard',1,8,1],['User access procedure','Procedure',1,5,1],['Remote work guideline','Guideline',1,9,1],['Acceptable use policy','Policy',1,0,1],['Backup procedure','Procedure',1,7,1]],apps:[0,2,0,2,0,2,1,0,0],treat:[1,1,1,1,1,1],priv:Object.fromEntries(PRIV.map(p=>[p[0],1])),data:DATA.map(d=>[d[1],2]),pick:bestPf(1000).p,budget:1000,w:[4,4,2,3,3],vendor:2,cl:Object.fromEntries(CLAUSE.map(c=>[c[0],1])),soc:2,kri:45,qa:1,qc:1});
+/* how the state of other topics drives each risk */
+function drivers(c){const a=arch(c.apps),n=conflicts(c.duty).length,un=c.data.filter((d,i)=>d[1]<2||d[0]<DATA[i][1]).length,pv=PRIV.filter(p=>!c.priv[p[0]]).length,ob=LAW.filter(l=>c.facts[l[0]]&&!c.own[l[0]]).length,cl=CLAUSE.filter(x=>!c.cl[x[0]]).length,p=pf(c.pick,c.budget).bad.length;return[1+n*.2,1+un*.15+pv*.08,a.old.length*.4+.2,.6+cl*.08+(VEND[c.vendor][2]&&VEND[c.vendor][3]?0:.4),.5+ob*.5+pv*.05,.8+p*.3]}
+/* findings: topic, what should be true, what is, why it matters, what to do */
+function findings(c){const o=[],add=(t,cr,co,ri,re)=>o.push({t,cr,co,ri,re}),J=a=>a.join(', ');
+ const ob=LAW.filter(l=>c.facts[l[0]]&&!c.own[l[0]]);if(ob.length)add(0,'Every legal and contractual requirement has a named owner.',`Nobody owns ${J(ob.map(l=>l[2]))}.`,'A breach can go unnoticed until a regulator finds it.','Assign an owner to each requirement and report compliance to management.');
+ const cf=conflicts(c.duty);if(cf.length)add(1,'No one can both make an error or commit fraud and hide it.',`${cf.length} conflicting pair${cf.length>1?'s':''} of duties, held by ${J([...new Set(cf.map(x=>x.who))])}.`,'Fraud or unapproved change could go undetected.','Separate the duties. Where that is impossible, add compensating controls such as independent log review.');
+ const od=c.docs.filter(d=>d[3]>LIMIT),ua=c.docs.filter(d=>!d[2]),or=c.docs.filter(d=>!d[4]);if(ua.length)add(2,'Policies are approved by management.',`Not approved: ${J(ua.map(d=>d[0].toLowerCase()))}.`,'It can’t be enforced.','Get formal approval, then communicate it.');if(od.length)add(2,'Documents are reviewed at least every 12 months, as this company requires.',`Overdue: ${J(od.map(d=>d[0].toLowerCase()))}.`,'The rules may no longer match the business or its risks.','Review now, and track due dates.');if(or.length)add(2,'Procedures follow from a policy.',`No policy stands behind the ${J(or.map(d=>d[0].toLowerCase()))}.`,'Staff follow steps that nobody set a purpose or a standard for.','Write and approve the parent policy.');
+ const a=arch(c.apps);if(a.lost.length)add(3,'Every business capability is supported.',`Nothing supports ${J(a.lost.map(x=>x.toLowerCase()))}.`,'The business can’t operate.','Correct the target architecture before retiring anything.');if(a.old.length)add(3,'Systems in use are supported by their supplier.',`Out of support: ${J(a.old.map(x=>x.toLowerCase()))}.`,'No security fixes, and failures take longer to repair.','Replace or retire them on an approved roadmap.');if(a.dup.length)add(3,'One system for each capability, unless there is a reason.',`Duplicate systems for ${J(a.dup.map(x=>x.toLowerCase()))}.`,'Higher cost, and records that disagree.','Choose one in the target architecture and retire the other.');
+ const y=years(c,3000),m=register(c).reduce((s,x)=>s+x.ale,0),b=y[Math.floor(y.length*.95)];if(m>APPETITE.mean||b>APPETITE.bad)add(4,'Residual risk is within the appetite the board approved.',`Expected loss is ${Math.round(m)}k a year${b>APPETITE.bad?`, and a 1-in-20 year costs ${Math.round(b)}k or more`:''}.`,'The company carries more risk than its board agreed to.','Treat the largest risks first, or have the board formally accept them.');
+ const pv=PRIV.filter(p=>!c.priv[p[0]]);if(pv.length)add(5,'Personal data is handled according to privacy principles.',`Not met: ${J([...new Set(pv.map(p=>p[2].toLowerCase()))])}.`,'Harm to patients, complaints, and penalties.','Assess the privacy impact before the data is shared, and fix each gap.');
+ const no=c.data.filter(d=>d[1]<2).length,lo=DATA.filter((d,i)=>c.data[i][0]<d[1]);if(no)add(6,'A business manager owns each data set.',`${no} data set${no>1?'s have':' has'} no business owner.`,'Nobody with authority decides on classification or access.','Assign business owners. IT stays custodian.');if(lo.length)add(6,'Data is classified by its most sensitive content.',`Classified too low: ${J(lo.map(d=>d[0].toLowerCase()))}.`,'Protection is weaker than the data needs.','Have the owner reclassify it, then adjust the controls.');
+ const p=pf(c.pick,c.budget);if(p.bad.length)add(7,'Investments fit the budget, the strategy and the obligations.',p.bad.join(' '),'Money goes to the wrong work.','Reprioritize the portfolio through the steering committee.');const nog=PROJ.filter((x,i)=>c.pick[i]&&x[3]==='None');if(nog.length)add(7,'Every funded project supports a business goal.',`${nog.map(x=>x[0]).join(', ')} supports none.`,'Budget is spent without a benefit to the business.','Require an approved business case before funding.');
+ const v=VEND[c.vendor];if(!(v[2]&&v[3]))add(8,'The chosen vendor meets every mandatory requirement.',`${v[0]} fails: ${J(MUST.filter((_,i)=>!v[2+i]).map(x=>x.toLowerCase()))}.`,'The requirement can’t be recovered after signing.','Reject bids that fail a mandatory requirement, whatever their score.');const mc=CLAUSE.filter(x=>!c.cl[x[0]]);if(mc.length)add(8,'The contract protects the company.',`Missing: ${J(mc.map(x=>x[1].split(',')[0].toLowerCase()))}.`,'No legal basis to insist on it later.','Negotiate the clauses before signing.');if(c.soc!==2)add(8,'Assurance reports match the risk.',`The company relies on a ${SOC[c.soc][0]} report for security.`,'Weak security controls at the vendor would not show.','Ask for a SOC 2 Type 2 report, and read the exceptions.');
+ const w=warn(c.kri);if(w.miss)add(9,'Risk indicators warn before a target is missed.',`The limit is set so high that ${w.miss} of ${w.spells} bad spells came without warning.`,'Management learns of the problem from customers.','Lower the limit, using past data.');else if(w.fals>4)add(9,'Indicators are trusted and acted on.',`${w.fals} warnings led to nothing.`,'People stop reacting to warnings.','Raise the limit, using past data.');
+ if(!c.qa)add(10,'Quality is built into the process.','Defects are found by inspection only. No one checks that the process is followed.','The same defects return with every release.','Set up quality assurance that is independent of the delivery team.');if(!c.qc)add(10,'Each release is checked before it goes out.','Releases go out without inspection.','Customers find the defects.','Test each release against agreed criteria.');return o}
+root.SIM={rng,LAW,STAFF,DUTY,CONF,conflicts,LIMIT,APPS,ACT,arch,RISK,TREAT,ln,treat,register,years,APPETITE,PRIV,CLS,OWN,DATA,PROJ,pf,bestPf,CRIT,VEND,MUST,score,CLAUSE,SOC,downtime,KRI,KPI,BADK,warn,quality,start,good,drivers,findings};
 })(typeof window==='undefined'?globalThis:window);
